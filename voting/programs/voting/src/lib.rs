@@ -6,6 +6,8 @@ declare_id!("5R9uwG6KfeLAhNm64AXGxeCSBUnfBJ9eXWrLev8npBKh");
 pub mod voting {
     use super::*;
 
+    pub const MAX_CANDIDATES: u64 = 20;
+
     pub fn init_poll(
         ctx: Context<InitPoll>,
         poll_id: u64,
@@ -15,6 +17,10 @@ pub mod voting {
         description: String,
     ) -> Result<()> {
         require!(start < end, ErrorCode::InvalidTimeRange);
+
+        // Even though macro does the job still it is better to throw a proper error message rather than waste CU
+        require!(name.len() <= 32, ErrorCode::NameTooLong);
+        require!(description.len() <= 280, ErrorCode::DescriptionTooLong);
 
         let poll = &mut ctx.accounts.poll;
 
@@ -41,10 +47,18 @@ pub mod voting {
             ErrorCode::Unauthorized
         );
 
+        require!(
+            poll.candidate_count < MAX_CANDIDATES,
+            ErrorCode::MaxCandidatesReached
+        );
+
+        let normalized = normalize_name(&name);
+        require!(normalized.len() <= 32, ErrorCode::NameTooLong);
+        
         let candidate = &mut ctx.accounts.candidate;
 
         candidate.poll = poll.key();
-        candidate.name = normalize_name(&name);
+        candidate.name = normalized;
         candidate.votes = 0;
 
         poll.candidate_count = poll
@@ -80,7 +94,19 @@ pub mod voting {
 
         Ok(())
     }
+
+   pub fn close_vote(ctx: Context<CloseVote>) -> Result<()> {
+        let poll = &ctx.accounts.poll;
+        let now = Clock::get()?.unix_timestamp;
+
+        require!(now > poll.end, ErrorCode::VotingNotEnded);
+        require!(ctx.accounts.voter.has_voted, ErrorCode::AlreadyVoted);
+
+        Ok(())
+    }
 }
+
+
 
 #[derive(Accounts)]
 #[instruction(poll_id: u64)]
@@ -116,7 +142,7 @@ pub struct InitCandidate<'info> {
         init,
         payer = authority,
         space = 8 + Candidate::INIT_SPACE,
-        seeds = [b"candidate", poll.key().as_ref(), name.as_bytes()],
+        seeds = [b"candidate", poll.key().as_ref(), normalize_name(&name).as_bytes()],
         bump
     )]
     pub candidate: Account<'info, Candidate>,
@@ -147,6 +173,22 @@ pub struct Vote<'info> {
     pub voter: Account<'info, Voter>,
 
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct CloseVote<'info> {
+    #[account(mut)]
+    pub voter_signer: Signer<'info>,
+
+    pub poll: Account<'info, Poll>,
+
+    #[account(
+        mut,
+        close = voter_signer,
+        seeds = [b"voter", poll.key().as_ref(), voter_signer.key().as_ref()],
+        bump
+    )]
+    pub voter: Account<'info, Voter>,
 }
 
 #[account]
@@ -206,6 +248,18 @@ pub enum ErrorCode {
 
     #[msg("Overflow")]
     Overflow,
+
+    #[msg("Name too long")]
+    NameTooLong,
+
+    #[msg("Description too long")]
+    DescriptionTooLong,
+
+    #[msg("Maximum number of candidates reached")]
+    MaxCandidatesReached,
+
+    #[msg("Voting has not ended yet")]
+    VotingNotEnded,
 }
 
 fn normalize_name(name: &str) -> String {
